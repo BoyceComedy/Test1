@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Webcam Art</title>
+<style>
+:root{
+  --fs-xs:12px; --fs-sm:14px;
+  --fw-body:400; --fw-strong:600;
+  --ctl-h:30px;
+  --bg:#000; --panel:rgba(18,18,24,.82); --line:rgba(255,255,255,.14);
+  --text:#e9e9f0; --muted:#9a9aab;
+}
+html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;
+  font:var(--fw-body) var(--fs-sm)/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text)}
+canvas{display:block;width:100vw;height:100vh}
+#ui{position:fixed;left:12px;bottom:12px;display:flex;gap:8px;align-items:center;
+  background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 10px;backdrop-filter:blur(8px)}
+#ui.hide{display:none}
+label{display:flex;gap:6px;align-items:center;font-weight:var(--fw-strong)}
+select,button{height:var(--ctl-h);font:inherit;color:var(--text);background:#22222c;border:1px solid var(--line);border-radius:6px;padding:0 8px}
+button{cursor:pointer}
+input[type=range]{width:120px}
+#stat{font-size:var(--fs-xs);color:var(--muted);font-variant-numeric:tabular-nums;min-width:120px}
+#msg{position:fixed;inset:0;display:grid;place-items:center;font-size:var(--fs-sm);color:var(--muted);pointer-events:none;text-align:center;padding:16px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="msg">Starting camera…</div>
+<div id="ui">
+  <select id="mode"></select>
+  <label>Particles <input id="amt" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+  <label><input id="mir" type="checkbox" checked> Mirror</label>
+  <button id="fs">Fullscreen</button>
+  <span id="stat"></span>
+</div>
+<video id="v" playsinline muted hidden></video>
+
+<script type="module">
+import { FilesetResolver, ImageSegmenter } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const MODES = [
+  { name: "1 · Nebula",         trail: 1, parts: 1   },
+  { name: "2 · Swirling Night", trail: 1, parts: .5  },
+  { name: "3 · Pointillist",    trail: 0, parts: 0   },
+  { name: "4 · Polka Infinity", trail: 0, parts: .003 },
+  { name: "5 · Ember Smoke",    trail: 1, parts: 1   },
+  { name: "6 · Op Waves",       trail: 0, parts: 0   },
+  { name: "7 · Stained Glass",  trail: 0, parts: .15 },
+];
+const MAX_PARTS = 160000;
+
+const $ = id => document.getElementById(id);
+const cvs = $("c"), video = $("v"), msg = $("msg"), stat = $("stat");
+const selMode = $("mode"), amt = $("amt"), mir = $("mir");
+MODES.forEach((m, i) => selMode.add(new Option(m.name, i)));
+let mode = 0;
+selMode.onchange = () => { mode = +selMode.value; clearTrails(); };
+$("fs").onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+addEventListener("keydown", e => {
+  if (e.key === "h" || e.key === "H") $("ui").classList.toggle("hide");
+  const n = +e.key; if (n >= 1 && n <= MODES.length) { selMode.value = n - 1; selMode.onchange(); }
+});
+
+// ---------- WebGL setup ----------
+const gl = cvs.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: false });
+if (!gl) { msg.textContent = "WebGL2 not available in this browser."; throw 0; }
+const halfFloat = !!gl.getExtension("EXT_color_buffer_float");
+
+const COMMON = `#version 300 es
+precision highp float;
+uniform sampler2D uVideo, uMask;
+uniform vec4 uCover;   // scale.xy, mirror
+uniform vec2 uRes;     // canvas px
+uniform float uT, uAsp, uPx;
+uniform int uMode;
+float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float hu(uint x){ x^=x>>16; x*=0x7feb352dU; x^=x>>15; x*=0x846ca68bU; x^=x>>16; return float(x)*(1./4294967295.); }
+float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(h21(i),h21(i+vec2(1,0)),f.x), mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x), f.y); }
+float fbm(vec2 p){ float s=0., a=.5; for(int i=0;i<4;i++){ s+=a*noise(p); p=p*2.03+17.1; a*=.5; } return s; }
+vec2 curl(vec2 p){ const float e=.05;
+  return vec2(noise(p+vec2(0,e))-noise(p-vec2(0,e)), noise(p-vec2(e,0))-noise(p+vec2(e,0)))/(2.*e); }
+vec3 hsv(float h,float s,float v){ vec3 k=clamp(abs(mod(h*6.+vec3(0,4,2),6.)-3.)-1.,0.,1.); return v*mix(vec3(1),k,s); }
+float luma(vec3 c){ return dot(c,vec3(.299,.587,.114)); }
+vec2 vuv(vec2 uv){ vec2 v=(uv-.5)*uCover.xy+.5; if(uCover.z>.5) v.x=1.-v.x; v.y=1.-v.y; return v; }
+float M(vec2 uv,float lod){ return textureLod(uMask, vuv(uv), lod).r; }
+float E(vec2 uv){ return clamp(abs(M(uv,0.)-M(uv,2.5))*3.5,0.,1.); }
+vec3 VID(vec2 uv){ return texture(uVideo, vuv(uv)).rgb; }
+`;
+
+const FS_VS = `#version 300 es
+out vec2 uv; void main(){ vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,0,1); }`;
+
+// Trail / feedback pass: advect previous frame along a flow field, fade, add emission.
+const TRAIL_FS = COMMON + `
+uniform sampler2D uPrev; uniform float uDt;
+in vec2 uv; out vec4 o;
+void main(){
+  vec2 p = uv*vec2(uAsp,1.);
+  float m = M(uv,0.), e = E(uv);
+  vec2 fl; float decay; vec3 prev, add = vec3(0);
+  if(uMode==1){            // swirling sky: vortices + rolling wave
+    fl = vec2(.25*sin(p.y*5.+uT*.25), .08*cos(p.x*3.+uT*.2));
+    for(int i=0;i<4;i++){
+      vec2 c = vec2(uAsp*(.15+.25*float(i)), .62+.15*sin(float(i)*2.1));
+      vec2 d = p-c; float r2 = dot(d,d);
+      fl += vec2(-d.y,d.x)*exp(-r2*28.)*(i%2==0?9.:-7.);
+    }
+    fl = (fl + curl(p*2.+uT*.05)*.15)*.0035;
+    prev = texture(uPrev, uv - fl*vec2(1./uAsp,1.)*uDt).rgb;
+    float n = fbm(p*5.+vec2(uT*.08,0.));
+    vec3 pal = mix(vec3(.03,.08,.32), vec3(.22,.45,.85), n);
+    pal = mix(pal, vec3(.55,.75,.95), smoothstep(.55,.65,n));
+    pal = mix(pal, vec3(1.,.82,.25), smoothstep(.66,.74,n));
+    o = vec4(mix(prev, pal, .035*uDt), 1.);
+    return;
+  }
+  if(uMode==4){            // rising smoke
+    fl = curl(p*3.+vec2(0,-uT*.3))*.0022 + vec2(0,.0028);
+    decay = .972;
+    add = hsv(fract(uT*.04 + uv.y*.35 + noise(p*2.)*.3), .85, 1.)*e*.11;
+  } else {                 // nebula: slow ghostly drift
+    fl = curl(p*2.+uT*.05)*.0014 + vec2(0,.0004);
+    decay = .982;
+    add = hsv(.58+.17*noise(p*3.+uT*.1), .55, 1.)*e*.05 + vec3(.25,.28,.5)*m*.004;
+  }
+  prev = texture(uPrev, uv - fl*vec2(1./uAsp,1.)*uDt).rgb;
+  o = vec4(prev*pow(decay,uDt) + add*uDt, 1.);
+}`;
+
+const COMP_FS = COMMON + `
+uniform sampler2D uTrail;
+in vec2 uv; out vec4 o;
+
+vec3 voronoi(vec2 px, float cs, out vec2 seedUV){
+  vec2 g = px/cs, i = floor(g), f = fract(g); float d1=9., d2=9.; vec2 best=vec2(0);
+  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+    vec2 o2=vec2(x,y), h=vec2(h21(i+o2),h21(i+o2+19.7));
+    h = .5+.4*sin(uT*.25+6.2832*h);
+    vec2 r=o2+h-f; float d=dot(r,r);
+    if(d<d1){ d2=d1; d1=d; best=i+o2+h; } else if(d<d2) d2=d;
+  }
+  seedUV = best*cs/uRes;
+  return vec3(sqrt(d2)-sqrt(d1), h21(floor(best*7.)), 0.);
+}
+
+void main(){
+  vec2 p = uv*vec2(uAsp,1.), px = uv*uRes;
+  float m = smoothstep(.3,.7,M(uv,0.)), e = E(uv);
+  vec3 vid = VID(uv); float l = luma(vid);
+  vec3 tr = 1.-exp(-texture(uTrail, uv).rgb*1.3);
+  vec3 col;
+
+  if(uMode==0){            // Nebula
+    vec3 bg = vec3(.008,.008,.02) + hsv(.68+.12*fbm(p*1.3),.7,1.)*pow(fbm(p*2.2+uT*.01),3.)*.22;
+    vec3 ghost = vec3(.5,.56,1.)*pow(l,1.3)*.38;
+    col = mix(bg, ghost, m*.9) + tr + vec3(.75,.8,1.)*e*.35;
+  }
+  else if(uMode==1){       // Swirling Night
+    float a = noise(uv*5.)*6.2832; mat2 R = mat2(cos(a),-sin(a),sin(a),cos(a));
+    float st = noise(R*(px/uPx)*vec2(.07,.5));
+    vec3 q = floor(vid*5.+st*.9)/5.;
+    q = clamp(mix(vec3(luma(q)), q, 1.5),0.,1.) * vec3(1.05,1.,.85);
+    vec3 sky = texture(uTrail, uv).rgb;
+    sky *= .85+.3*noise(R*(px/uPx)*vec2(.05,.35));
+    col = mix(sky, q*(.8+.35*st), m) + vec3(1.,.8,.3)*e*.5;
+  }
+  else if(uMode==2){       // Pointillist
+    col = vec3(.95,.92,.84);
+    float cs = 7.*uPx;
+    for(int k=0;k<3;k++){
+      vec2 off = vec2(float(k)*.37, float(k)*.61)*cs;
+      vec2 g = (px+off)/cs, i = floor(g), f = fract(g)-.5;
+      f -= (vec2(h21(i+float(k)*7.), h21(i+float(k)*13.))-.5)*.35;
+      vec2 cuv = ((i+.5)*cs-off)/uRes;
+      vec3 v = VID(cuv); float lv = luma(v); float mm = M(cuv,0.);
+      vec3 c; float rad;
+      if(k==0){ c = clamp(mix(vec3(lv), v, 2.1)*1.08,0.,1.); rad=.46;
+                c = mix(c*vec3(.75,1.05,.95)+vec3(0.,.05,.04), c, mm); }
+      else if(k==1){ c = mix(vec3(.18,.16,.55), vec3(.1,.35,.3), h21(i)); rad=.36*(1.-lv); }
+      else { c = mix(vec3(1.,.72,.25), vec3(1.,.95,.6), h21(i)); rad=.34*lv*lv; }
+      float d = length(f), w = 1.2/cs;
+      col = mix(col, c, smoothstep(rad+w, rad-w, d));
+    }
+  }
+  else if(uMode==3){       // Polka Infinity
+    float wob = M(uv,3.);
+    // background: red field, white dots drifting upward
+    float cs = 34.*uPx; vec2 g = (px + vec2(0., uT*14.*uPx))/cs;
+    if(mod(floor(g.y),2.)>.5) g.x += .5;
+    vec2 i = floor(g), f = fract(g)-.5;
+    float r = .1+.14*h21(i) + .04*sin(uT*1.5+h21(i+3.)*6.28) + wob*.1;
+    float w = 1.2/cs;
+    vec3 bg = mix(vec3(.84,.07,.11), vec3(1.), smoothstep(r+w,r-w,length(f)));
+    // person: yellow with black dots, dot size follows shadows (halftone)
+    float cp = 15.*uPx; vec2 gp = px/cp; if(mod(floor(gp.y),2.)>.5) gp.x += .5;
+    vec2 ip = floor(gp), fp = fract(gp)-.5;
+    float lp = luma(VID((ip+.5)*cp/uRes));
+    float rp = mix(.08,.5,pow(1.-lp,1.2)); float wp = 1.2/cp;
+    vec3 fig = mix(vec3(1.,.83,.08), vec3(.03), smoothstep(rp+wp,rp-wp,length(fp)));
+    col = mix(bg, fig, m);
+    col = mix(col, vec3(0.), smoothstep(.35,.6,e));
+  }
+  else if(uMode==4){       // Ember Smoke
+    vec3 bg = mix(vec3(.02,.01,.02), vec3(.09,.03,.05), uv.y*.6+fbm(p*2.)*.4);
+    vec3 fig = vec3(.9,.55,.35)*pow(l,1.5)*.25;
+    col = mix(bg, fig, m) + tr + hsv(fract(uT*.04+uv.y*.35),.7,1.)*e*.35;
+  }
+  else if(uMode==5){       // Op Waves
+    float b = M(uv,3.5);
+    float ph = p.y*55. + b*12. + sin(p.x*4.+uT*.7)*1.4 + uT*1.2;
+    float s = sin(ph), w = fwidth(ph);
+    float bw = smoothstep(-w,w,s);
+    float ph2 = p.x*55. + l*7. + b*6. - uT*1.2;
+    float s2 = sin(ph2), w2 = fwidth(ph2);
+    float bw2 = smoothstep(-w2,w2,s2);
+    vec3 stripe = mix(vec3(.06,.08,.3), mix(vec3(.95,.3,.22), vec3(.15,.75,.7), step(.5,fract(p.x*1.5+uT*.05))), bw2);
+    col = mix(vec3(bw), stripe, m);
+  }
+  else {                   // Stained Glass
+    vec2 sA, sB;
+    vec3 a = voronoi(px, 80.*uPx, sA);
+    vec3 b = voronoi(px, 26.*uPx, sB);
+    vec3 jewel = hsv(fract(a.y*.7+uT*.02), .85, .55+.4*fbm(sA*6.+uT*.1));
+    jewel *= .7+.5*smoothstep(1.2,0.,length((uv-.5)*vec2(uAsp,1.)));
+    vec3 v = VID(sB); v = clamp(mix(vec3(luma(v)), v, 1.8)*1.15,0.,1.);
+    float leadA = smoothstep(.04,.1,a.x), leadB = smoothstep(.05,.12,b.x);
+    col = mix(jewel*leadA, v*leadB, m);
+    col = mix(col, vec3(.02), smoothstep(.3,.6,e));
+  }
+  o = vec4(col,1.);
+}`;
+
+// Particles are stateless: position, colour and life are pure functions of (id, time),
+// gated by the person mask read in the vertex shader. Nothing is stored or simulated on the CPU.
+const PART_VS = COMMON + `
+out vec4 vCol; out float vType; out float vRot;
+void main(){
+  uint u = uint(gl_VertexID)*4u;
+  float r1=hu(u), r2=hu(u+1u), r3=hu(u+2u), r4=hu(u+3u);
+  vec2 q; float a=0., size=2.; vec3 c=vec3(1); vType=0.; vRot=r4*6.2832;
+
+  if(uMode==0){
+    q = vec2(r1,r2) + .015*vec2(sin(uT*.15*(r3+.3)+r4*6.28), cos(uT*.11*(r4+.3)+r3*6.28));
+    float tw = .55+.45*sin(uT*(1.5+r4*4.)+r1*60.);
+    if(r3<.0012){ vType=2.+floor(r4*4.); size=10.+8.*r1; a=.55; c=vec3(.85,.9,1.); }      // ring / polygons
+    else if(r3<.004){ vType=1.; size=10.+18.*r2*r2; a=.8*tw; c=vec3(.9,.92,1.); }         // sparkle
+    else { size=1.5+2.*r4; float e=E(q), m=M(q,1.); a=(e*1.4+m*.22+.03)*tw; c=mix(vec3(.6,.65,1.),vec3(1.),r2); }
+  }
+  else if(uMode==1){
+    float k = floor(r1*4.);
+    vec2 cen = vec2(.15+.25*k, .62+.15*sin(k*2.1));
+    float rad = .03+r2*.2+.01*sin(uT*.5+r1*30.), ang = r3*6.2832 + uT*(k==0.||k==2.?1.:-1.)*.08/(rad+.05);
+    q = cen*vec2(1.,1.) + vec2(cos(ang)/uAsp, sin(ang))*rad;
+    if(gl_VertexID<14){ q = vec2(.06+r2*.88, .74+r3*.22); vType=2.; size=36.+30.*r1; a=.5+.2*sin(uT+r1*9.); c=vec3(1.,.9,.45); }
+    else { size=1.5+2.5*r4; a=.28; c=mix(vec3(1.,.85,.35), vec3(.8,.9,1.), r4>.5?1.:0.); }
+    a *= 1.-M(q,1.);
+  }
+  else if(uMode==3){
+    q = vec2(r1, fract(r2 + uT*(.02+.03*r3))); vType=6.; size=8.+26.*r4; a=1.; c=vec3(1.);
+  }
+  else if(uMode==4){
+    float L = uT*(.25+.35*r3)+r4, cyc = floor(L), life = fract(L);
+    uint s = u ^ (uint(cyc)*0x9E3779B9u);
+    vec2 sp = vec2(hu(s*7u+1u), hu(s*7u+2u));
+    q = sp + vec2(sin(life*6.+r1*20.)*.02/uAsp, life*.28);
+    a = E(sp)*(1.-life)*smoothstep(0.,.08,life)*1.6;
+    vType = r1<.03 ? 1. : 0.; size = vType>.5 ? 9.+6.*r2 : 2.+3.*r2;
+    c = hsv(.02+.12*r1+life*.06, .85, 1.);
+  }
+  else if(uMode==6){
+    q = vec2(r1, fract(r2 - uT*(.01+.02*r3)));
+    vType=1.; size=6.+14.*r4*r4; a=.5*(.5+.5*sin(uT*2.+r1*40.)); c=hsv(r3,.35,1.);
+  }
+  if(a<.01){ gl_Position=vec4(2,2,2,1); gl_PointSize=0.; return; }
+  vCol = vec4(c, a);
+  gl_Position = vec4(q*2.-1., 0., 1.);
+  gl_PointSize = size*uPx;
+}`;
+
+const PART_FS = `#version 300 es
+precision highp float;
+in vec4 vCol; in float vType; in float vRot; out vec4 o;
+void main(){
+  vec2 q = gl_PointCoord*2.-1.; q.y=-q.y; float r = length(q), a, solid=0.;
+  if(vType<.5)      a = exp(-r*r*5.);
+  else if(vType<1.5) a = exp(-r*r*18.)*1.4 + (exp(-abs(q.x)*16.)*exp(-abs(q.y)*2.6) + exp(-abs(q.y)*16.)*exp(-abs(q.x)*2.6))*.9;
+  else if(vType<2.5) a = smoothstep(.14,0.,abs(r-.68)) + exp(-r*r*20.)*.4;
+  else if(vType<5.5){ float n=vType, k=6.2832/n, ang=atan(q.y,q.x)+vRot;
+                      float d=cos(floor(.5+ang/k)*k-ang)*r; a=smoothstep(.14,0.,abs(d-.6)); }
+  else { a = smoothstep(1.,.88,r); solid = 1.; }
+  a *= smoothstep(1.,.85,r);
+  if(a<.004) discard;
+  o = vec4(vCol.rgb*a*vCol.a, a*vCol.a*solid);
+}`;
+
+function prog(vs, fs){
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name; u[name] = gl.getUniformLocation(p, name); }
+  return { p, u };
+}
+const P = { trail: prog(FS_VS, TRAIL_FS), comp: prog(FS_VS, COMP_FS), part: prog(PART_VS, PART_FS) };
+gl.bindVertexArray(gl.createVertexArray());
+
+function tex(filter){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+const videoTex = tex(gl.LINEAR), maskTex = tex(gl.LINEAR_MIPMAP_LINEAR);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+gl.generateMipmap(gl.TEXTURE_2D);
+
+let trails = [], tw = 0, th = 0;
+function makeTrails(){
+  trails.forEach(t => { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); });
+  tw = Math.max(1, cvs.width >> 1); th = Math.max(1, cvs.height >> 1);
+  trails = [0, 1].map(() => {
+    const t = tex(gl.LINEAR);
+    if (halfFloat) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, tw, th, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, tw, th, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    return { tex: t, fb };
+  });
+  clearTrails();
+}
+function clearTrails(){
+  for (const t of trails) { gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+let pxScale = 1;
+function resize(){
+  pxScale = Math.min(devicePixelRatio || 1, 1.5);
+  cvs.width = Math.round(innerWidth * pxScale); cvs.height = Math.round(innerHeight * pxScale);
+  makeTrails();
+}
+addEventListener("resize", resize); resize();
+
+// ---------- Camera + segmentation ----------
+let segmenter = null, maskBuf = null, segMs = 0;
+const segCanvas = document.createElement("canvas"), sctx = segCanvas.getContext("2d", { willReadFrequently: false });
+
+function onMask(res){
+  const mk = res.confidenceMasks && res.confidenceMasks[0]; if (!mk) return;
+  const w = mk.width, h = mk.height, f = mk.getAsFloat32Array();
+  if (!maskBuf || maskBuf.length !== w * h) maskBuf = new Uint8Array(w * h);
+  for (let i = 0; i < f.length; i++) maskBuf[i] = maskBuf[i] * .35 + f[i] * 165.75; // temporal smoothing
+  gl.bindTexture(gl.TEXTURE_2D, maskTex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, maskBuf);
+  gl.generateMipmap(gl.TEXTURE_2D);
+}
+
+async function start(){
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    video.srcObject = stream; await video.play();
+  } catch (e) { msg.textContent = "Camera not available: " + e.message; return; }
+  msg.textContent = "Loading person detection…";
+  try {
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    const opts = (delegate) => ({
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite", delegate },
+      runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false,
+    });
+    try { segmenter = await ImageSegmenter.createFromOptions(files, opts("GPU")); }
+    catch { segmenter = await ImageSegmenter.createFromOptions(files, opts("CPU")); }
+  } catch (e) { msg.textContent = "Could not load person detection: " + e.message; return; }
+  const sw = 256; segCanvas.width = sw; segCanvas.height = Math.round(sw * video.videoHeight / video.videoWidth);
+  msg.textContent = "";
+}
+start();
+
+// ---------- Render loop ----------
+let lastVT = -1, last = performance.now(), cur = 0, fpsAcc = 0, fpsN = 0, fps = 0;
+function common(pr, t){
+  const u = pr.u, A = cvs.width / cvs.height, B = (video.videoWidth || 16) / (video.videoHeight || 9);
+  gl.uniform4f(u.uCover, A > B ? 1 : A / B, A > B ? B / A : 1, mir.checked ? 1 : 0, 0);
+  gl.uniform2f(u.uRes, cvs.width, cvs.height);
+  gl.uniform1f(u.uT, t); gl.uniform1f(u.uAsp, A); gl.uniform1f(u.uPx, pxScale);
+  gl.uniform1i(u.uMode, mode);
+  gl.uniform1i(u.uVideo, 0); gl.uniform1i(u.uMask, 1);
+}
+
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(now - last, 100); last = now;
+  fpsAcc += dt; fpsN++; if (fpsAcc > 500) { fps = 1000 * fpsN / fpsAcc; fpsAcc = fpsN = 0; }
+  const t = now / 1000, dt60 = dt / 16.667;
+
+  if (video.readyState >= 2 && video.currentTime !== lastVT) {   // only work when the camera has a new frame
+    lastVT = video.currentTime;
+    gl.bindTexture(gl.TEXTURE_2D, videoTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+    if (segmenter) {
+      const s0 = performance.now();
+      sctx.drawImage(video, 0, 0, segCanvas.width, segCanvas.height);
+      segmenter.segmentForVideo(segCanvas, now, onMask);
+      segMs = segMs * .9 + (performance.now() - s0) * .1;
+    }
+  }
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, videoTex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, maskTex);
+  gl.disable(gl.BLEND);
+
+  const M = MODES[mode];
+  if (M.trail) {
+    const src = trails[cur], dst = trails[cur ^ 1];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb); gl.viewport(0, 0, tw, th);
+    gl.useProgram(P.trail.p); common(P.trail, t);
+    gl.uniform1f(P.trail.u.uDt, Math.min(dt60, 3));
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, src.tex); gl.uniform1i(P.trail.u.uPrev, 2);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    cur ^= 1;
+  }
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, cvs.width, cvs.height);
+  gl.useProgram(P.comp.p); common(P.comp, t);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, trails[cur].tex); gl.uniform1i(P.comp.u.uTrail, 2);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  const n = Math.floor(MAX_PARTS * M.parts * +amt.value);
+  if (n > 0) {
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(P.part.p); common(P.part, t);
+    gl.drawArrays(gl.POINTS, 0, n);
+  }
+  stat.textContent = `${fps.toFixed(0)} fps · seg ${segMs.toFixed(1)} ms`;
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
